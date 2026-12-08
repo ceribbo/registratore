@@ -29,10 +29,14 @@ keyUsage = critical,digitalSignature
 extendedKeyUsage = critical,codeSigning
 EOF
 
-PASS=$(openssl rand -hex 16)
-openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
+# Usa l'openssl di sistema (LibreSSL): OpenSSL 3+ (es. Homebrew) crea file .p12
+# con una cifratura che "security import" di macOS non sa leggere.
+OPENSSL=/usr/bin/openssl
+
+PASS=$($OPENSSL rand -hex 16)
+$OPENSSL req -x509 -newkey rsa:2048 -nodes -days 3650 \
   -keyout "$TMP/key.pem" -out "$TMP/cert.pem" -config "$TMP/cert.cnf" 2>/dev/null
-openssl pkcs12 -export -inkey "$TMP/key.pem" -in "$TMP/cert.pem" \
+$OPENSSL pkcs12 -export -inkey "$TMP/key.pem" -in "$TMP/cert.pem" \
   -out "$TMP/id.p12" -passout "pass:$PASS"
 security import "$TMP/id.p12" -k "$KEYCHAIN" -P "$PASS" -T /usr/bin/codesign
 
