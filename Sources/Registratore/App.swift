@@ -56,7 +56,7 @@ struct DisclaimerView: View {
             Text("Sei responsabile di come usi l'app: rispetta le leggi applicabili, informa gli altri partecipanti e chiedi il loro consenso quando necessario, e non diffondere le registrazioni senza averne diritto.")
                 .fixedSize(horizontal: false, vertical: true)
 
-            Text("Registrazioni e trascrizioni restano sul tuo Mac. Se il modello di dettatura locale non è installato, la trascrizione usa i server Apple.")
+            Text("Registrazioni e trascrizioni restano sul tuo Mac: la trascrizione avviene in locale con Whisper. Internet serve solo per scaricare il modello la prima volta.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -124,20 +124,27 @@ struct ContentView: View {
             Toggle("Trascrivi a fine registrazione", isOn: $recorder.transcribe)
                 .disabled(recorder.state != .idle)
 
+            ModelView()
+
             Picker("Lingua", selection: $recorder.language) {
                 Text("Italiano").tag("it-IT")
                 Text("English").tag("en-US")
             }
             .disabled(recorder.state != .idle)
 
+            Button {
+                Task { await recorder.transcribeExistingFile() }
+            } label: {
+                Label("Trascrivi un file...", systemImage: "doc.text")
+            }
+            .disabled(recorder.state != .idle)
+            .help("Trascrive un audio o video già registrato (m4a, mp3, wav, mp4, mov...)")
+
             if let message = recorder.message {
                 Text(message)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                if recorder.needsDictation {
-                    Button("Apri impostazioni Dettatura") { recorder.openDictationSettings() }
-                }
             }
 
             Divider()
@@ -150,6 +157,61 @@ struct ContentView: View {
         }
         .padding()
         .frame(width: 300)
+    }
+}
+
+// MARK: - Modello di trascrizione
+
+struct ModelView: View {
+    @EnvironmentObject var recorder: Recorder
+
+    var body: some View {
+        let option = WhisperModel.option(recorder.modelID)
+        VStack(alignment: .leading, spacing: 6) {
+            Picker("Modello", selection: $recorder.modelID) {
+                ForEach(WhisperModel.options) { model in
+                    // Il segno di spunta indica i modelli già scaricati
+                    Text("\(model.title) · \(model.size)\(WhisperModel.isInstalled(model.id) ? "  ✓" : "")")
+                        .tag(model.id)
+                }
+            }
+            .disabled(recorder.state != .idle || recorder.modelStatus != nil)
+
+            Text(option.note)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if let status = recorder.modelStatus {
+                HStack(alignment: .top, spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(status)
+                        .font(.caption)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } else if recorder.modelInstalled {
+                HStack {
+                    Label("Scaricato, funziona offline", systemImage: "checkmark.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Elimina") { Task { await recorder.deleteModel() } }
+                        .buttonStyle(.link)
+                        .font(.caption)
+                        .disabled(recorder.state != .idle)
+                        .help("Cancella il modello dal Mac per liberare \(option.size)")
+                }
+            } else {
+                Text("Va scaricato una sola volta (\(option.size)); se non lo fai ora, verrà scaricato alla prima trascrizione.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button("Scarica modello (\(option.size))") {
+                    Task { await recorder.installModel() }
+                }
+                .disabled(recorder.state != .idle)
+            }
+        }
     }
 }
 

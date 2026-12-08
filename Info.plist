@@ -22,9 +22,11 @@
     <string>AppIcon</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>Serve per registrare la tua voce durante le call.</string>
-    <key>NSSpeechRecognitionUsageDescription</key>
-    <string>Serve per trascrivere le registrazioni.</string>
     <key>NSDocumentsFolderUsageDescription</key>
     <string>Le registrazioni vengono salvate in Documenti/Registratore.</string>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>Serve per trascrivere i file audio che scegli e salvare la trascrizione accanto.</string>
+    <key>NSDesktopFolderUsageDescription</key>
+    <string>Serve per trascrivere i file audio che scegli e salvare la trascrizione accanto.</string>
 </dict>
 </plist>

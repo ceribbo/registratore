@@ -4,7 +4,7 @@ import AppKit
 import CoreGraphics
 
 enum RecorderError: LocalizedError {
-    case noDisplay, noMicrophone, microphoneUnavailable, appNotRunning, export, speechDenied, speechUnavailable, dictationDisabled
+    case noDisplay, noMicrophone, microphoneUnavailable, appNotRunning, export
 
     var errorDescription: String? {
         switch self {
@@ -13,9 +13,6 @@ enum RecorderError: LocalizedError {
         case .microphoneUnavailable: return "Il microfono selezionato non è disponibile. Scegline un altro."
         case .appNotRunning: return "L'app selezionata non è in esecuzione. Aprila o scegli \"Tutte le app\"."
         case .export: return "Esportazione del mix non riuscita."
-        case .speechDenied: return "Permesso di riconoscimento vocale negato (Impostazioni di Sistema > Privacy e sicurezza > Riconoscimento vocale)."
-        case .speechUnavailable: return "Riconoscimento vocale non disponibile per questa lingua."
-        case .dictationDisabled: return "La Dettatura di macOS è disattivata, quindi la trascrizione non è possibile. Attivala in Impostazioni di Sistema > Tastiera > Dettatura, poi riprova. L'audio è stato salvato comunque."
         }
     }
 }
@@ -45,8 +42,17 @@ final class Recorder: ObservableObject {
         didSet { UserDefaults.standard.set(language, forKey: "language") }
     }
     @Published private(set) var lastSession: URL?
-    /// Vero se l'ultima trascrizione è fallita perché la Dettatura è disattivata.
-    @Published private(set) var needsDictation = false
+    /// Modello Whisper scelto (vedi WhisperModel.options).
+    @Published var modelID: String {
+        didSet {
+            UserDefaults.standard.set(modelID, forKey: "whisperModel")
+            modelInstalled = WhisperModel.isInstalled(modelID)
+        }
+    }
+    /// Vero quando il modello scelto è già sul Mac (la trascrizione funziona offline).
+    @Published private(set) var modelInstalled = false
+    /// Avanzamento del download/preparazione del modello, se in corso.
+    @Published private(set) var modelStatus: String?
 
     // Fonti
     @Published var useMicrophone: Bool {
@@ -89,6 +95,8 @@ final class Recorder: ObservableObject {
         enhanceVoice = defaults.object(forKey: "enhanceVoice") as? Bool ?? true
         useSystemAudio = defaults.object(forKey: "useSystemAudio") as? Bool ?? true
         systemAppBundleID = defaults.string(forKey: "systemAppBundleID") ?? ""
+        modelID = WhisperModel.option(defaults.string(forKey: "whisperModel") ?? WhisperModel.defaultID).id
+        modelInstalled = WhisperModel.isInstalled(modelID)
         refreshSources()
     }
 
@@ -124,7 +132,6 @@ final class Recorder: ObservableObject {
             return
         }
         message = nil
-        needsDictation = false
         state = .busy("Avvio...")
 
         var micDevice: String?
@@ -146,10 +153,6 @@ final class Recorder: ObservableObject {
             _ = CGRequestScreenCaptureAccess()
             fail("Per catturare l'audio delle call serve il permesso \"Registrazione schermo e audio di sistema\" (Impostazioni di Sistema > Privacy e sicurezza). Abilitalo, poi chiudi e riapri l'app.")
             return
-        }
-
-        if transcribe {
-            _ = await Transcriber.requestAuthorization()
         }
 
         let folder: URL
@@ -255,15 +258,19 @@ final class Recorder: ObservableObject {
         if transcribe {
             state = .busy("Trascrivo... (può richiedere qualche minuto)")
             do {
-                let text = try await Transcriber.transcribeConversation(tracks: tracks, locale: language)
+                let text = try await Transcriber.transcribeConversation(tracks: tracks, locale: language,
+                                                                       model: modelID) { status in
+                    Task { @MainActor [weak self] in
+                        // Ignora aggiornamenti arrivati dopo la fine
+                        if case .busy = self?.state { self?.state = .busy(status) }
+                    }
+                }
                 try text.write(to: folder.appendingPathComponent("trascrizione.txt"),
                                atomically: true, encoding: .utf8)
-            } catch RecorderError.dictationDisabled {
-                needsDictation = true
-                message = RecorderError.dictationDisabled.localizedDescription
             } catch {
-                message = "Trascrizione non riuscita: \(error.localizedDescription)"
+                message = "Trascrizione non riuscita: \(error.localizedDescription) L'audio è stato salvato comunque."
             }
+            modelInstalled = WhisperModel.isInstalled(modelID)
         }
 
         Self.cleanUpTracks(in: folder, keep: !mixed)
@@ -277,10 +284,75 @@ final class Recorder: ObservableObject {
 
     // MARK: - Utilità
 
-    func openDictationSettings() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension") {
-            NSWorkspace.shared.open(url)
+    /// Scarica e prepara il modello Whisper in anticipo, così la prima trascrizione non deve aspettare.
+    func installModel() async {
+        guard modelStatus == nil else { return }
+        modelStatus = "Avvio download..."
+        let id = modelID
+        do {
+            try await WhisperModel.shared.install(id) { status in
+                Task { @MainActor [weak self] in
+                    if self?.modelStatus != nil { self?.modelStatus = status }
+                }
+            }
+            message = "Modello di trascrizione pronto: da ora la trascrizione funziona anche offline."
+        } catch {
+            message = error.localizedDescription
         }
+        modelStatus = nil
+        modelInstalled = WhisperModel.isInstalled(modelID)
+    }
+
+    /// Trascrive un file audio/video scelto dall'utente e salva il testo accanto al file
+    /// (o in Documenti/Registratore se quella cartella non è scrivibile).
+    func transcribeExistingFile() async {
+        guard state == .idle else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        let panel = NSOpenPanel()
+        panel.title = "Scegli un file da trascrivere"
+        panel.prompt = "Trascrivi"
+        panel.allowedContentTypes = [.audio, .movie]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        guard panel.runModal() == .OK, let source = panel.url else { return }
+
+        message = nil
+        state = .busy("Preparo la trascrizione...")
+        do {
+            let text = try await Transcriber.transcribeFile(source, locale: language, model: modelID) { status in
+                Task { @MainActor [weak self] in
+                    if case .busy = self?.state { self?.state = .busy(status) }
+                }
+            }
+            let name = source.deletingPathExtension().lastPathComponent + " - trascrizione.txt"
+            var output = source.deletingLastPathComponent().appendingPathComponent(name)
+            do {
+                try text.write(to: output, atomically: true, encoding: .utf8)
+            } catch {
+                try FileManager.default.createDirectory(at: rootFolder, withIntermediateDirectories: true)
+                output = rootFolder.appendingPathComponent(name)
+                try text.write(to: output, atomically: true, encoding: .utf8)
+            }
+            message = "Trascrizione salvata: \"\(output.lastPathComponent)\"."
+            NSWorkspace.shared.activateFileViewerSelecting([output])
+        } catch {
+            message = "Trascrizione non riuscita: \(error.localizedDescription)"
+        }
+        modelInstalled = WhisperModel.isInstalled(modelID)
+        state = .idle
+    }
+
+    /// Cancella dal disco il modello scelto, per liberare spazio.
+    func deleteModel() async {
+        guard state == .idle, modelStatus == nil else { return }
+        let option = WhisperModel.option(modelID)
+        do {
+            try await WhisperModel.shared.delete(option.id)
+            message = "Modello \"\(option.title)\" eliminato (\(option.size) liberati)."
+        } catch {
+            message = "Eliminazione non riuscita: \(error.localizedDescription)"
+        }
+        modelInstalled = WhisperModel.isInstalled(modelID)
     }
 
     func openFolder() {
